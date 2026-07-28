@@ -1,0 +1,1140 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PROGRAM_NAME="$(basename "$0")"
+PROJECT_NAME=""
+PRODUCT_NAME=""
+TARGET_DIR=""
+FRONTEND="react-vite"
+BACKEND="go"
+DATABASE="sqlite"
+PACKAGE_MANAGER="npm"
+PRESET=""
+FRONTEND_OVERRIDE=""
+BACKEND_OVERRIDE=""
+DATABASE_OVERRIDE=""
+PACKAGE_MANAGER_OVERRIDE=""
+NON_INTERACTIVE=false
+FORCE=false
+ASSUME_YES=false
+DRY_RUN=false
+
+usage() {
+  cat <<EOF
+Generate a documentation-driven project development system.
+
+Usage:
+  $PROGRAM_NAME [options]
+
+Options:
+  --project-name NAME       Technical/repository name
+  --product-name NAME       Human-facing product name (defaults to project name)
+  --target DIR              Destination directory (defaults to ./NAME)
+  --frontend STACK          react-vite | nextjs | vue-vite | sveltekit | none
+  --backend STACK           go | node-fastify | python-fastapi | rust-axum | none
+  --database DATABASE       sqlite | postgres | mysql | none
+  --package-manager TOOL    npm | pnpm | yarn | bun | nub
+  --preset PRESET           fullstack-go | saas-typescript | api-python | api-rust | custom
+  --list-presets            Show available presets
+  --non-interactive         Require flags instead of prompting
+  --yes                     Skip the confirmation prompt
+  --dry-run                 Preview resolved values and files without writing
+  --force                   Overwrite generated files that already exist
+  -h, --help                Show this help
+
+Example:
+  $PROGRAM_NAME \\
+    --project-name acme-ops \\
+    --product-name "Acme Ops" \\
+    --target /tmp/acme-ops \\
+    --frontend react-vite \\
+    --backend go \\
+    --database sqlite \\
+    --package-manager pnpm \\
+    --yes \\
+    --non-interactive
+EOF
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+validate_choice() {
+  local value="$1"
+  local label="$2"
+  shift 2
+  local choice
+  for choice in "$@"; do
+    if [[ "$value" == "$choice" ]]; then
+      return 0
+    fi
+  done
+  die "unsupported $label '$value'"
+}
+
+prompt_default() {
+  local prompt="$1"
+  local default_value="$2"
+  local answer=""
+  read -r -p "$prompt [$default_value]: " answer
+  printf '%s' "${answer:-$default_value}"
+}
+
+choose() {
+  local prompt="$1"
+  local default_number="$2"
+  shift 2
+  local options=("$@")
+  local answer=""
+  local index=1
+
+  printf '\n%s\n' "$prompt" >&2
+  for option in "${options[@]}"; do
+    if [[ "$index" -eq "$default_number" ]]; then
+      printf '  %s) %s (recommended)\n' "$index" "$option" >&2
+    else
+      printf '  %s) %s\n' "$index" "$option" >&2
+    fi
+    index=$((index + 1))
+  done
+
+  while true; do
+    read -r -p "Select [$default_number]: " answer
+    answer="${answer:-$default_number}"
+    if [[ "$answer" =~ ^[0-9]+$ ]] &&
+      [[ "$answer" -ge 1 ]] &&
+      [[ "$answer" -le "${#options[@]}" ]]; then
+      printf '%s' "$answer"
+      return 0
+    fi
+    printf 'Choose a number from 1 to %s.\n' "${#options[@]}" >&2
+  done
+}
+
+confirm() {
+  local prompt="$1"
+  local answer=""
+  if [[ "$ASSUME_YES" == true || "$NON_INTERACTIVE" == true ]]; then
+    return 0
+  fi
+  read -r -p "$prompt [Y/n]: " answer
+  case "$answer" in
+    ""|y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+list_presets() {
+  cat <<'EOF'
+fullstack-go    React + Vite, Go, SQLite, Nub
+saas-typescript Next.js, Fastify, PostgreSQL, pnpm
+api-python      No frontend, FastAPI, PostgreSQL
+api-rust        No frontend, Axum, PostgreSQL
+custom          Choose each stack value
+EOF
+}
+
+apply_preset() {
+  case "$1" in
+    fullstack-go)
+      FRONTEND="react-vite"
+      BACKEND="go"
+      DATABASE="sqlite"
+      PACKAGE_MANAGER="nub"
+      ;;
+    saas-typescript)
+      FRONTEND="nextjs"
+      BACKEND="node-fastify"
+      DATABASE="postgres"
+      PACKAGE_MANAGER="pnpm"
+      ;;
+    api-python)
+      FRONTEND="none"
+      BACKEND="python-fastapi"
+      DATABASE="postgres"
+      PACKAGE_MANAGER="npm"
+      ;;
+    api-rust)
+      FRONTEND="none"
+      BACKEND="rust-axum"
+      DATABASE="postgres"
+      PACKAGE_MANAGER="npm"
+      ;;
+    custom|"")
+      ;;
+    *)
+      die "unsupported preset '$1' (use --list-presets)"
+      ;;
+  esac
+}
+
+slugify() {
+  printf '%s' "$1" |
+    tr '[:upper:]' '[:lower:]' |
+    sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+escape_sed_replacement() {
+  printf '%s' "$1" | sed 's/[&|\\]/\\&/g'
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --project-name)
+      [[ $# -ge 2 ]] || die "--project-name requires a value"
+      PROJECT_NAME="$2"
+      shift 2
+      ;;
+    --product-name)
+      [[ $# -ge 2 ]] || die "--product-name requires a value"
+      PRODUCT_NAME="$2"
+      shift 2
+      ;;
+    --target)
+      [[ $# -ge 2 ]] || die "--target requires a value"
+      TARGET_DIR="$2"
+      shift 2
+      ;;
+    --frontend)
+      [[ $# -ge 2 ]] || die "--frontend requires a value"
+      FRONTEND_OVERRIDE="$2"
+      shift 2
+      ;;
+    --backend)
+      [[ $# -ge 2 ]] || die "--backend requires a value"
+      BACKEND_OVERRIDE="$2"
+      shift 2
+      ;;
+    --database)
+      [[ $# -ge 2 ]] || die "--database requires a value"
+      DATABASE_OVERRIDE="$2"
+      shift 2
+      ;;
+    --package-manager)
+      [[ $# -ge 2 ]] || die "--package-manager requires a value"
+      PACKAGE_MANAGER_OVERRIDE="$2"
+      shift 2
+      ;;
+    --preset)
+      [[ $# -ge 2 ]] || die "--preset requires a value"
+      PRESET="$2"
+      shift 2
+      ;;
+    --list-presets)
+      list_presets
+      exit 0
+      ;;
+    --non-interactive)
+      NON_INTERACTIVE=true
+      shift
+      ;;
+    --yes)
+      ASSUME_YES=true
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --force)
+      FORCE=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option '$1' (use --help)"
+      ;;
+  esac
+done
+
+apply_preset "$PRESET"
+[[ -z "$FRONTEND_OVERRIDE" ]] || FRONTEND="$FRONTEND_OVERRIDE"
+[[ -z "$BACKEND_OVERRIDE" ]] || BACKEND="$BACKEND_OVERRIDE"
+[[ -z "$DATABASE_OVERRIDE" ]] || DATABASE="$DATABASE_OVERRIDE"
+[[ -z "$PACKAGE_MANAGER_OVERRIDE" ]] || PACKAGE_MANAGER="$PACKAGE_MANAGER_OVERRIDE"
+
+if [[ "$NON_INTERACTIVE" == false ]]; then
+  if [[ -z "$PRESET" ]]; then
+    preset_choice="$(choose "Choose a project preset" 1 \
+      "Full-stack Go — React/Vite + Go + SQLite" \
+      "TypeScript SaaS — Next.js + Fastify + PostgreSQL" \
+      "Python API — FastAPI + PostgreSQL" \
+      "Rust API — Axum + PostgreSQL" \
+      "Custom — choose every stack value")"
+    case "$preset_choice" in
+      1) PRESET="fullstack-go" ;;
+      2) PRESET="saas-typescript" ;;
+      3) PRESET="api-python" ;;
+      4) PRESET="api-rust" ;;
+      5) PRESET="custom" ;;
+    esac
+    apply_preset "$PRESET"
+  fi
+
+  PROJECT_NAME="$(prompt_default "Technical project name" "${PROJECT_NAME:-my-project}")"
+  PRODUCT_NAME="$(prompt_default "Product name" "${PRODUCT_NAME:-$PROJECT_NAME}")"
+  if [[ "$PRESET" == "custom" ]]; then
+    frontend_choice="$(choose "Choose a frontend" 1 \
+      "React + TypeScript + Vite" \
+      "Next.js + TypeScript" \
+      "Vue + TypeScript + Vite" \
+      "SvelteKit + TypeScript" \
+      "None")"
+    case "$frontend_choice" in
+      1) FRONTEND="react-vite" ;;
+      2) FRONTEND="nextjs" ;;
+      3) FRONTEND="vue-vite" ;;
+      4) FRONTEND="sveltekit" ;;
+      5) FRONTEND="none" ;;
+    esac
+
+    backend_choice="$(choose "Choose a backend" 1 \
+      "Go" \
+      "Node.js + TypeScript + Fastify" \
+      "Python + FastAPI" \
+      "Rust + Axum" \
+      "None")"
+    case "$backend_choice" in
+      1) BACKEND="go" ;;
+      2) BACKEND="node-fastify" ;;
+      3) BACKEND="python-fastapi" ;;
+      4) BACKEND="rust-axum" ;;
+      5) BACKEND="none" ;;
+    esac
+
+    database_choice="$(choose "Choose a database" 1 "SQLite" "PostgreSQL" "MySQL" "None")"
+    case "$database_choice" in
+      1) DATABASE="sqlite" ;;
+      2) DATABASE="postgres" ;;
+      3) DATABASE="mysql" ;;
+      4) DATABASE="none" ;;
+    esac
+
+    if [[ "$FRONTEND" != "none" || "$BACKEND" == "node-fastify" ]]; then
+      package_choice="$(choose "Choose a Node package manager" 2 "npm" "pnpm" "yarn" "Bun" "Nub")"
+      case "$package_choice" in
+        1) PACKAGE_MANAGER="npm" ;;
+        2) PACKAGE_MANAGER="pnpm" ;;
+        3) PACKAGE_MANAGER="yarn" ;;
+        4) PACKAGE_MANAGER="bun" ;;
+        5) PACKAGE_MANAGER="nub" ;;
+      esac
+    fi
+  fi
+  TARGET_DIR="$(prompt_default "Destination directory" "${TARGET_DIR:-./$(slugify "$PROJECT_NAME")}")"
+fi
+
+[[ -n "$PROJECT_NAME" ]] || die "--project-name is required in non-interactive mode"
+[[ -n "$PRODUCT_NAME" ]] || PRODUCT_NAME="$PROJECT_NAME"
+[[ -n "$TARGET_DIR" ]] || TARGET_DIR="./$(slugify "$PROJECT_NAME")"
+
+validate_choice "$FRONTEND" frontend react-vite nextjs vue-vite sveltekit none
+validate_choice "$BACKEND" backend go node-fastify python-fastapi rust-axum none
+validate_choice "$DATABASE" database sqlite postgres mysql none
+validate_choice "$PACKAGE_MANAGER" package-manager npm pnpm yarn bun nub
+
+if [[ "$FRONTEND" == "none" && "$BACKEND" == "none" ]]; then
+  die "frontend and backend cannot both be 'none'"
+fi
+
+case "$PACKAGE_MANAGER" in
+  npm) PM_INSTALL="npm install"; PM_DEV="npm run dev"; PM_BUILD="npm run build"; PM_TEST="npm test" ;;
+  pnpm) PM_INSTALL="pnpm install"; PM_DEV="pnpm dev"; PM_BUILD="pnpm build"; PM_TEST="pnpm test" ;;
+  yarn) PM_INSTALL="yarn install"; PM_DEV="yarn dev"; PM_BUILD="yarn build"; PM_TEST="yarn test" ;;
+  bun) PM_INSTALL="bun install"; PM_DEV="bun run dev"; PM_BUILD="bun run build"; PM_TEST="bun test" ;;
+  nub) PM_INSTALL="nub install"; PM_DEV="nub run dev"; PM_BUILD="nub run build"; PM_TEST="nub run test" ;;
+esac
+
+case "$FRONTEND" in
+  react-vite) FRONTEND_LABEL="React + TypeScript + Vite"; FRONTEND_ROOT="frontend"; FRONTEND_STRUCTURE="src/app, src/components, src/features, src/lib" ;;
+  nextjs) FRONTEND_LABEL="Next.js + TypeScript"; FRONTEND_ROOT="frontend"; FRONTEND_STRUCTURE="src/app, src/components, src/features, src/lib" ;;
+  vue-vite) FRONTEND_LABEL="Vue + TypeScript + Vite"; FRONTEND_ROOT="frontend"; FRONTEND_STRUCTURE="src/components, src/features, src/router, src/lib" ;;
+  sveltekit) FRONTEND_LABEL="SvelteKit + TypeScript"; FRONTEND_ROOT="frontend"; FRONTEND_STRUCTURE="src/routes, src/lib/components, src/lib/features" ;;
+  none) FRONTEND_LABEL="None"; FRONTEND_ROOT=""; FRONTEND_STRUCTURE="not applicable" ;;
+esac
+
+case "$BACKEND" in
+  go) BACKEND_LABEL="Go"; BACKEND_ROOT="backend"; BACKEND_DEV="go run ./cmd/server"; BACKEND_TEST="go test ./..."; BACKEND_BUILD="go build ./cmd/server"; BACKEND_STRUCTURE="cmd/server, internal/core, internal/modules" ;;
+  node-fastify) BACKEND_LABEL="Node.js + TypeScript + Fastify"; BACKEND_ROOT="backend"; BACKEND_DEV="$PM_DEV"; BACKEND_TEST="$PM_TEST"; BACKEND_BUILD="$PM_BUILD"; BACKEND_STRUCTURE="src/app, src/core, src/modules" ;;
+  python-fastapi) BACKEND_LABEL="Python + FastAPI"; BACKEND_ROOT="backend"; BACKEND_DEV="uv run uvicorn app.main:app --reload"; BACKEND_TEST="uv run pytest"; BACKEND_BUILD="uv build"; BACKEND_STRUCTURE="app/core, app/modules, tests" ;;
+  rust-axum) BACKEND_LABEL="Rust + Axum"; BACKEND_ROOT="backend"; BACKEND_DEV="cargo run"; BACKEND_TEST="cargo test"; BACKEND_BUILD="cargo build --release"; BACKEND_STRUCTURE="src/core, src/modules, tests" ;;
+  none) BACKEND_LABEL="None"; BACKEND_ROOT=""; BACKEND_DEV="not applicable"; BACKEND_TEST="not applicable"; BACKEND_BUILD="not applicable"; BACKEND_STRUCTURE="not applicable" ;;
+esac
+
+PROJECT_SLUG="$(slugify "$PROJECT_NAME")"
+TODAY="$(date +%Y-%m-%d)"
+
+print_plan() {
+  cat <<EOF
+
+Project system plan
+  Project:         $PROJECT_NAME
+  Product:         $PRODUCT_NAME
+  Preset:          ${PRESET:-custom}
+  Frontend:        $FRONTEND_LABEL
+  Backend:         $BACKEND_LABEL
+  Database:        $DATABASE
+  Package manager: $PACKAGE_MANAGER
+  Destination:     $TARGET_DIR
+EOF
+}
+
+write_file() {
+  local relative_path="$1"
+  local destination="$TARGET_DIR/$relative_path"
+  local project_name_escaped product_name_escaped
+  if [[ -e "$destination" && "$FORCE" == false ]]; then
+    die "refusing to overwrite '$destination'; use --force to replace generated files"
+  fi
+  mkdir -p "$(dirname "$destination")"
+  project_name_escaped="$(escape_sed_replacement "$PROJECT_NAME")"
+  product_name_escaped="$(escape_sed_replacement "$PRODUCT_NAME")"
+  sed \
+    -e "s|{{PROJECT_NAME}}|$project_name_escaped|g" \
+    -e "s|{{PROJECT_SLUG}}|$PROJECT_SLUG|g" \
+    -e "s|{{PRODUCT_NAME}}|$product_name_escaped|g" \
+    -e "s|{{FRONTEND}}|$FRONTEND_LABEL|g" \
+    -e "s|{{FRONTEND_PRESET}}|$FRONTEND|g" \
+    -e "s|{{FRONTEND_ROOT}}|$FRONTEND_ROOT|g" \
+    -e "s|{{FRONTEND_STRUCTURE}}|$FRONTEND_STRUCTURE|g" \
+    -e "s|{{BACKEND}}|$BACKEND_LABEL|g" \
+    -e "s|{{BACKEND_PRESET}}|$BACKEND|g" \
+    -e "s|{{BACKEND_ROOT}}|$BACKEND_ROOT|g" \
+    -e "s|{{BACKEND_STRUCTURE}}|$BACKEND_STRUCTURE|g" \
+    -e "s|{{DATABASE}}|$DATABASE|g" \
+    -e "s|{{PACKAGE_MANAGER}}|$PACKAGE_MANAGER|g" \
+    -e "s|{{PM_INSTALL}}|$PM_INSTALL|g" \
+    -e "s|{{PM_DEV}}|$PM_DEV|g" \
+    -e "s|{{PM_BUILD}}|$PM_BUILD|g" \
+    -e "s|{{PM_TEST}}|$PM_TEST|g" \
+    -e "s|{{BACKEND_DEV}}|$BACKEND_DEV|g" \
+    -e "s|{{BACKEND_TEST}}|$BACKEND_TEST|g" \
+    -e "s|{{BACKEND_BUILD}}|$BACKEND_BUILD|g" \
+    -e "s|{{TODAY}}|$TODAY|g" \
+    > "$destination"
+}
+
+remove_generated_block() {
+  local file="$1"
+  local block="$2"
+  local temporary_file
+  temporary_file="$(mktemp "${TMPDIR:-/tmp}/project-system-block.XXXXXX")"
+  awk -v start="<!-- ${block}_START -->" -v finish="<!-- ${block}_END -->" '
+    $0 == start { skipping = 1; next }
+    $0 == finish { skipping = 0; next }
+    !skipping { print }
+  ' "$file" > "$temporary_file"
+  mv "$temporary_file" "$file"
+}
+
+strip_generated_markers() {
+  local file="$1"
+  local temporary_file
+  temporary_file="$(mktemp "${TMPDIR:-/tmp}/project-system-markers.XXXXXX")"
+  awk '!/^<!-- (FRONTEND|BACKEND)_(START|END) -->$/' "$file" > "$temporary_file"
+  mv "$temporary_file" "$file"
+}
+
+print_plan
+
+if [[ "$DRY_RUN" == true ]]; then
+  cat <<'EOF'
+
+Files to generate
+  AGENTS.md
+  README.md
+  docs/README.md and numbered documentation layers
+  docs/templates/*
+  docs/60-work-tracking/{active,deferred,archive}
+  prompts/*
+  scripts/check-project-docs.sh
+EOF
+  exit 0
+fi
+
+if ! confirm "Generate these files?"; then
+  printf 'Cancelled; no files were written.\n'
+  exit 0
+fi
+
+mkdir -p "$TARGET_DIR"
+
+write_file "AGENTS.md" <<'EOF'
+# {{PROJECT_NAME}} agent instructions
+
+These instructions apply to this repository.
+
+## Product vocabulary
+
+- **{{PRODUCT_NAME}}** is the customer-facing product.
+- **{{PROJECT_NAME}}** is the technical repository name.
+- Add canonical domain terms here before implementation begins.
+- Mark historical or forbidden terminology explicitly.
+
+Do not silently change established product vocabulary or source-of-truth
+ownership. Promote durable changes into the relevant documentation layer.
+
+## Start here
+
+1. Read `README.md`.
+2. Read `docs/README.md`.
+3. Check `docs/60-work-tracking/active/` for matching focused work.
+4. Read the product, architecture, technical-design, and implementation
+   contracts governing the change.
+
+## Locked stack
+
+```txt
+Frontend: {{FRONTEND}}
+Backend: {{BACKEND}}
+Database: {{DATABASE}}
+Node tooling: {{PACKAGE_MANAGER}}
+```
+
+Changing the locked stack requires an explicit architecture decision and
+corresponding documentation update.
+
+## Canonical commands
+
+<!-- FRONTEND_START -->
+Frontend commands, when a frontend exists:
+
+```bash
+cd {{FRONTEND_ROOT}}
+{{PM_INSTALL}}
+{{PM_DEV}}
+{{PM_BUILD}}
+{{PM_TEST}}
+```
+<!-- FRONTEND_END -->
+
+<!-- BACKEND_START -->
+Backend commands:
+
+```bash
+cd {{BACKEND_ROOT}}
+{{BACKEND_DEV}}
+{{BACKEND_TEST}}
+{{BACKEND_BUILD}}
+```
+<!-- BACKEND_END -->
+
+Do not introduce an additional package manager or overlapping command surface
+without an explicit project decision.
+
+## Documentation layers
+
+```txt
+00-context          history, vocabulary, and research inputs
+10-product          users, outcomes, behavior, and workflows
+20-architecture     ownership and system boundaries
+30-technical-design durable subsystem mechanics
+40-implementation   milestone scope and acceptance contracts
+50-delivery         deployment and operator procedures
+60-work-tracking    current bounded execution work
+```
+
+Work tracking is not a second backlog. Promote stable decisions into durable
+product, architecture, or technical-design documents.
+
+## Work-item lifecycle
+
+- Check for a matching active work item before focused implementation.
+- Use a work item for investigations, cross-cutting changes, and bug clusters.
+- Mark checklist items complete only after verification.
+- Record blockers and deliberate deferrals explicitly.
+- Archive a work item only after its completion rule passes.
+- Move deliberately postponed work to `deferred/` with unchecked items intact.
+
+## Code organization
+
+Frontend preset: `{{FRONTEND_PRESET}}`
+
+```txt
+{{FRONTEND_ROOT}}: {{FRONTEND_STRUCTURE}}
+```
+
+Backend preset: `{{BACKEND_PRESET}}`
+
+```txt
+{{BACKEND_ROOT}}: {{BACKEND_STRUCTURE}}
+```
+
+General rules:
+
+- Keep transport and route handlers thin.
+- Put business rules in the domain/module that owns them.
+- Do not write another module's persistence directly.
+- Keep shared infrastructure generic; do not turn it into a business-logic
+  junk drawer.
+- Prefer explicit dependencies and transaction boundaries.
+- Update structural documentation in the same change as structural code.
+
+## Verification
+
+Use the smallest relevant verification first, then expand according to risk:
+
+```txt
+focused tests
+-> module/package tests
+-> typecheck and production build
+-> workflow acceptance test
+-> full regression
+-> deployment/restore/rollback evidence when external state changes
+```
+
+Do not claim completion from implementation alone. Use the governing build
+specification's acceptance and completion rules.
+
+## Commit style
+
+```txt
+scope: short imperative summary
+```
+
+Preferred scopes:
+
+```txt
+frontend
+backend
+docs
+chore(dev)
+```
+EOF
+
+write_file "README.md" <<'EOF'
+# {{PRODUCT_NAME}}
+
+`{{PROJECT_NAME}}` is the technical repository for {{PRODUCT_NAME}}.
+
+## Documentation
+
+Start at [`docs/README.md`](docs/README.md). Documentation is organized by
+decision level, from context and product behavior through implementation,
+delivery, and current work.
+
+## Stack
+
+| Area | Selection |
+|---|---|
+| Frontend | {{FRONTEND}} |
+| Backend | {{BACKEND}} |
+| Database | {{DATABASE}} |
+| Node tooling | {{PACKAGE_MANAGER}} |
+
+## Local development
+
+<!-- FRONTEND_START -->
+Frontend:
+
+```bash
+cd {{FRONTEND_ROOT}}
+{{PM_INSTALL}}
+{{PM_DEV}}
+```
+<!-- FRONTEND_END -->
+
+<!-- BACKEND_START -->
+Backend:
+
+```bash
+cd {{BACKEND_ROOT}}
+{{BACKEND_DEV}}
+```
+<!-- BACKEND_END -->
+
+## Verification
+
+<!-- FRONTEND_START -->
+```bash
+# Frontend
+cd {{FRONTEND_ROOT}}
+{{PM_TEST}}
+{{PM_BUILD}}
+```
+<!-- FRONTEND_END -->
+
+<!-- BACKEND_START -->
+```bash
+# Backend
+cd {{BACKEND_ROOT}}
+{{BACKEND_TEST}}
+{{BACKEND_BUILD}}
+```
+<!-- BACKEND_END -->
+
+```bash
+# Documentation structure
+./scripts/check-project-docs.sh
+```
+
+Add one canonical workflow acceptance command once the first vertical product
+journey exists.
+EOF
+
+write_file "docs/README.md" <<'EOF'
+# {{PROJECT_NAME}} documentation
+
+This directory is organized by decision level. Start with product intent and
+move downward as work becomes more concrete.
+
+## 00 Context
+
+History, vocabulary, research inputs, and constraints inherited from earlier
+systems.
+
+## 10 Product
+
+Users, outcomes, workflows, behavior, product specifications, and explicit
+non-goals.
+
+## 20 Architecture
+
+System ownership, boundaries, data flow, integration direction, and major
+architectural decisions.
+
+## 30 Technical Design
+
+Locked stack, runtime mechanics, persistence rules, security boundaries, code
+organization, and deliberate technical debt.
+
+## 40 Implementation
+
+Milestone build specifications and phased implementation plans. Build specs
+define acceptance; work trackers do not replace them.
+
+## 50 Delivery
+
+Deployment, operations, backup/restore, rollback, support procedures, and
+redacted verification records.
+
+## 60 Work Tracking
+
+Current bounded work:
+
+- `active/` — in progress
+- `deferred/` — deliberately postponed and incomplete
+- `archive/` — completed execution records
+
+Templates are available in [`templates/`](templates/).
+EOF
+
+write_file "docs/00-context/README.md" <<'EOF'
+# Context
+
+Record project origin, canonical vocabulary, research sources, inherited
+constraints, and historical decisions here. Context explains why the project
+exists but does not override current product or architecture contracts.
+EOF
+
+write_file "docs/10-product/README.md" <<'EOF'
+# Product
+
+Document users, desired outcomes, workflows, state changes, business rules,
+included behavior, and explicit non-goals here.
+
+Start the first product document from `../templates/product-workflow.md`.
+EOF
+
+write_file "docs/20-architecture/README.md" <<'EOF'
+# Architecture
+
+Document system ownership, source-of-truth boundaries, dependencies, data flow,
+integration direction, and rejected alternatives here.
+
+Start decisions from `../templates/architecture-decision.md`.
+EOF
+
+write_file "docs/30-technical-design/README.md" <<'EOF'
+# Technical Design
+
+Document durable runtime mechanics, persistence and transaction rules, API
+contracts, security boundaries, code organization, and technical debt here.
+
+Start designs from `../templates/technical-design.md`.
+EOF
+
+write_file "docs/40-implementation/README.md" <<'EOF'
+# Implementation
+
+Build specifications define milestone scope, ownership, acceptance evidence,
+and completion. Implementation plans divide an accepted specification into
+phases with observable exit conditions.
+EOF
+
+write_file "docs/50-delivery/README.md" <<'EOF'
+# Delivery
+
+Keep runbooks and target-specific evidence separate:
+
+```txt
+runbook             how to perform an operation
+verification record proof it was performed for a specific target
+```
+
+Never store secrets, session cookies, private records, or backup contents in a
+verification record.
+EOF
+
+write_file "docs/60-work-tracking/README.md" <<'EOF'
+# Work tracking
+
+This directory tracks bounded execution work that is smaller or more temporary
+than a product milestone.
+
+## Lifecycle
+
+1. Create a work item under `active/`.
+2. Check items only after implementation or a decision is verified.
+3. Promote stable decisions into durable documentation.
+4. Move completed work to `archive/` with its completion date.
+5. Move deliberately postponed work to `deferred/`, preserving unchecked work.
+
+Do not use this directory as a second product backlog.
+EOF
+
+for directory in \
+  "docs/60-work-tracking/active" \
+  "docs/60-work-tracking/deferred" \
+  "docs/60-work-tracking/archive" \
+  "docs/50-delivery/records"; do
+  mkdir -p "$TARGET_DIR/$directory"
+  touch "$TARGET_DIR/$directory/.gitkeep"
+done
+
+write_file "docs/templates/product-workflow.md" <<'EOF'
+# [Product or workflow]
+
+Status: draft
+Date: YYYY-MM-DD
+
+## Outcome
+
+## Users and goals
+
+## Trigger
+
+## Workflow
+
+## Business rules
+
+## State transitions
+
+## Source-of-truth ownership
+
+## Included
+
+## Not included
+
+## Open product decisions
+EOF
+
+write_file "docs/templates/architecture-decision.md" <<'EOF'
+# [Architecture decision]
+
+Status: proposed
+Date: YYYY-MM-DD
+
+## Context
+
+## Goal
+
+## Ownership boundaries
+
+## Data flow
+
+## Invariants
+
+## Alternatives considered
+
+## Decision
+
+## Consequences
+
+## Follow-up technical designs
+EOF
+
+write_file "docs/templates/technical-design.md" <<'EOF'
+# [Subsystem] technical design
+
+Status: draft
+Date: YYYY-MM-DD
+
+## Goal
+
+## Non-goals
+
+## Runtime lifecycle
+
+## Data model
+
+## Interfaces
+
+## Transaction and consistency rules
+
+## Security and failure handling
+
+## Code organization
+
+## Verification contract
+
+## Technical debt
+EOF
+
+write_file "docs/templates/build-spec.md" <<'EOF'
+# [Milestone] build specification
+
+Status: proposed
+Date: YYYY-MM-DD
+
+## Outcome
+
+## Scope
+
+## Ownership and transaction boundaries
+
+## Persistence contract
+
+## API contract
+
+## User experience contract
+
+## Security and failure handling
+
+## Included
+
+## Explicitly deferred
+
+## Acceptance evidence
+
+## Completion rule
+EOF
+
+write_file "docs/templates/implementation-plan.md" <<'EOF'
+# [Milestone] implementation plan
+
+Status: active
+Date: YYYY-MM-DD
+Build spec:
+
+## Delivery strategy
+
+## Phase 0: Characterize the starting point
+
+Tasks:
+
+Exit:
+
+## Phase 1: Implement the foundation
+
+Tasks:
+
+Exit:
+
+## Phase 2: Close the vertical workflow
+
+Tasks:
+
+Exit:
+
+## Migration guarantees
+
+## Verification baseline
+EOF
+
+write_file "docs/templates/work-item.md" <<'EOF'
+# [Bounded outcome]
+
+Status: active
+Started date: YYYY-MM-DD
+
+## Outcome
+
+## Scope
+
+## Known Starting Point
+
+## Checklist
+
+- [ ] 
+
+## Verification
+
+- `[command]`
+
+## Completion Rule
+
+## Durable Docs to Update
+EOF
+
+write_file "docs/templates/runbook.md" <<'EOF'
+# [Operation] runbook
+
+Status: draft
+
+## Purpose
+
+## Preconditions
+
+## Inputs and secrets
+
+## Procedure
+
+## Verification
+
+## Failure recovery
+
+## Rollback
+
+## Evidence to retain
+EOF
+
+write_file "docs/templates/verification-record.md" <<'EOF'
+# [Operation] verification record
+
+verified_at_utc:
+operator:
+environment:
+version:
+commit:
+artifact_identity:
+
+## Checks
+
+## Backup and restore
+
+## Rollback
+
+## Known limits
+
+## Follow-up
+
+Do not include credentials, tokens, private records, or backup contents.
+EOF
+
+write_file "prompts/implement-feature.md" <<'EOF'
+# Implement a feature
+
+Implement `[outcome]` in this repository.
+
+First read `AGENTS.md` and `docs/README.md`. Check
+`docs/60-work-tracking/active/` for matching work. Identify the product,
+architecture, technical-design, and implementation contracts governing the
+change.
+
+Preserve source-of-truth ownership. Implement the smallest complete vertical
+workflow. Update durable documentation for stable decisions. Verify against the
+build specification, record exact commands and results, and archive the work
+item only after its completion rule passes.
+
+Do not broaden scope or introduce dependencies forbidden by `AGENTS.md`.
+EOF
+
+write_file "prompts/investigate-problem.md" <<'EOF'
+# Investigate a problem
+
+Investigate `[problem]` without implementing a fix.
+
+Read the governing documents and matching active work item. Trace behavior from
+entry point through ownership boundaries, persistence, and tests. Report:
+
+- observed behavior;
+- expected behavior and governing contract;
+- root cause;
+- affected components;
+- risk and migration implications;
+- recommended fix;
+- required verification.
+EOF
+
+write_file "prompts/review-documentation.md" <<'EOF'
+# Review documentation consistency
+
+Review documentation consistency for `[area]`.
+
+Compare product behavior, architecture ownership, technical design,
+implementation contracts, active tracking, and delivery evidence. Identify:
+
+- contradictions;
+- stale status claims;
+- duplicated sources of truth;
+- stable decisions living only in work tracking;
+- completed work still marked active;
+- acceptance claims without evidence.
+
+Recommend the smallest reconciliation and name the authoritative document for
+each decision.
+EOF
+
+write_file "prompts/close-work-item.md" <<'EOF'
+# Close a work item
+
+Review `[work item]` for completion.
+
+Do not rely on checked boxes alone. Verify its completion rule, exact commands,
+acceptance evidence, durable-document updates, and unresolved deferrals. If it
+is complete, record the completion date and move it to `archive/`. If it is
+deliberately postponed, preserve unchecked items and move it to `deferred/`.
+Otherwise leave it active and state precisely what remains.
+EOF
+
+write_file "scripts/check-project-docs.sh" <<'EOF'
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+required_paths="
+AGENTS.md
+README.md
+docs/README.md
+docs/00-context
+docs/10-product
+docs/20-architecture
+docs/30-technical-design
+docs/40-implementation
+docs/50-delivery
+docs/60-work-tracking/active
+docs/60-work-tracking/deferred
+docs/60-work-tracking/archive
+docs/templates/work-item.md
+"
+
+missing=0
+for path in $required_paths; do
+  if [[ ! -e "$path" ]]; then
+    printf 'missing: %s\n' "$path" >&2
+    missing=1
+  fi
+done
+
+if [[ "$missing" -ne 0 ]]; then
+  exit 1
+fi
+
+printf 'project documentation structure is valid\n'
+EOF
+
+chmod +x "$TARGET_DIR/scripts/check-project-docs.sh"
+
+if [[ "$FRONTEND" == "none" ]]; then
+  remove_generated_block "$TARGET_DIR/AGENTS.md" "FRONTEND"
+  remove_generated_block "$TARGET_DIR/README.md" "FRONTEND"
+fi
+if [[ "$BACKEND" == "none" ]]; then
+  remove_generated_block "$TARGET_DIR/AGENTS.md" "BACKEND"
+  remove_generated_block "$TARGET_DIR/README.md" "BACKEND"
+fi
+strip_generated_markers "$TARGET_DIR/AGENTS.md"
+strip_generated_markers "$TARGET_DIR/README.md"
+
+printf 'Generated project development system in %s\n' "$TARGET_DIR"
+printf 'Frontend: %s\n' "$FRONTEND_LABEL"
+printf 'Backend: %s\n' "$BACKEND_LABEL"
+printf 'Database: %s\n' "$DATABASE"
+printf 'Next: review AGENTS.md, define vocabulary, and write the first product workflow.\n'
