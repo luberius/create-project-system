@@ -25,10 +25,8 @@ configuration and asks for confirmation before writing.
 
 ## Download and run
 
-After replacing `<owner>` with the repository owner:
-
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/<owner>/create-project-system/main/create-project-system)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/luberius/create-project-system/main/create-project-system)"
 ```
 
 `bash -c` keeps standard input available for the interactive menus.
@@ -94,4 +92,3 @@ escaping, overrides, and overwrite protection.
 - `--dry-run` creates no destination.
 - Interactive generation requires confirmation unless `--yes` is supplied.
 - Frontend and backend cannot both be `none`.
-
